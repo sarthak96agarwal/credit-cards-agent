@@ -1,0 +1,7 @@
+pydantic-ai[openai]
+fastapi
+uvicorn
+httpx
+langfuse
+structlog
+python-dotenv
