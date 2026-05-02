@@ -17,7 +17,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from collections import Counter
+
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelResponse, ToolCallPart
 
 load_dotenv()
 
@@ -79,6 +81,24 @@ def _parse_history(raw: list[dict]):
         return []
 
 
+def _extract_tool_calls(messages) -> dict:
+    """Return tool call metadata from a completed agent run's message list."""
+    calls = [
+        part.tool_name
+        for msg in messages
+        if isinstance(msg, ModelResponse)
+        for part in msg.parts
+        if isinstance(part, ToolCallPart)
+    ]
+    counts = Counter(calls)
+    return {
+        "tools_called": calls,              # ordered list, includes repeats
+        "tool_call_count": len(calls),      # total calls
+        "unique_tool_count": len(counts),   # distinct tools
+        "tool_call_counts": dict(counts),   # {"get_benefit_status": 2, ...}
+    }
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 @app.get("/health")
@@ -130,6 +150,7 @@ async def chat_stream(req: ChatRequest):
     async def generate():
         full_response: list[str] = []
         error: Exception | None = None
+        tool_meta: dict = {}
 
         try:
             async with httpx.AsyncClient(timeout=60) as client:
@@ -147,6 +168,7 @@ async def chat_stream(req: ChatRequest):
                     async for chunk in stream.stream_text(delta=True):
                         full_response.append(chunk)
                         yield f"data: {json.dumps({'chunk': chunk})}\n\n"
+                    tool_meta = _extract_tool_calls(stream.all_messages())
 
         except Exception as exc:
             error = exc
@@ -175,10 +197,14 @@ async def chat_stream(req: ChatRequest):
                 owner_id=req.owner_id,
                 duration_s=round(time.perf_counter() - t0, 2),
                 response_chars=len(response_text),
+                **tool_meta,
             )
             if root_obs:
                 try:
-                    root_obs.update(output={"response": response_text})
+                    root_obs.update(
+                        output={"response": response_text},
+                        metadata=tool_meta,
+                    )
                     root_obs.end()
                 except Exception:
                     pass
@@ -222,7 +248,11 @@ async def chat(req: ChatRequest):
                         deps=deps,
                         message_history=history,
                     )
-                span.update(output={"response": result.output})
+                tool_meta = _extract_tool_calls(result.all_messages())
+                span.update(
+                    output={"response": result.output},
+                    metadata=tool_meta,
+                )
             structlog.contextvars.clear_contextvars()
         else:
             async with httpx.AsyncClient(timeout=60) as client:
@@ -232,6 +262,7 @@ async def chat(req: ChatRequest):
                     deps=deps,
                     message_history=history,
                 )
+            tool_meta = _extract_tool_calls(result.all_messages())
 
         log.info(
             "request_end",
@@ -239,6 +270,7 @@ async def chat(req: ChatRequest):
             owner_id=req.owner_id,
             duration_s=round(time.perf_counter() - t0, 2),
             response_chars=len(result.output),
+            **tool_meta,
         )
         return {"response": result.output}
 
